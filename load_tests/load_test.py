@@ -31,6 +31,7 @@ import importlib
 import pytz
 import socket
 import concurrent.futures
+import multiprocessing
 import hf_hydrodata as hf
 
 
@@ -148,27 +149,50 @@ def execute_parallel_calls(
     into the execution_results list.
     """
 
-    futures = []
-    nthreads = nparallel
+    st_time = time.time()
 
-    # Start parallel threads to execute the scenarios
-    with concurrent.futures.ThreadPoolExecutor(max_workers=nthreads) as executor:
+    # Use separate processes (not threads) to simulate independent users.
+    # When /hydrodata is mounted, hf_hydrodata reads netCDF files in-process and
+    # netCDF4/HDF5 is not thread-safe (parallel threads cause HDF errors and seg faults).
+    # Each process has its own HDF5 library state.
+    # Prefer "fork" so workers start immediately and the (slow) startup and imports
+    # of the workers are not counted in the test duration.
+    if "fork" in multiprocessing.get_all_start_methods():
+        mp_context = multiprocessing.get_context("fork")
+    else:
+        mp_context = multiprocessing.get_context()
+
+    futures = {}
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=nparallel, mp_context=mp_context
+    ) as executor:
         for calln in range(0, nparallel):
-            future = executor.submit(
-                send_request, calln, execution_results, scenario, hot_cold
-            )
-    # Wait for all threads to complete
-    _ = [future.result() for future in concurrent.futures.as_completed(futures)]
+            future = executor.submit(send_request, calln, scenario, hot_cold)
+            futures[future] = calln
+
+        # Wait for all processes to complete and collect their results
+        for future in concurrent.futures.as_completed(futures):
+            calln = futures[future]
+            try:
+                execution_results[calln] = future.result()
+            except Exception as e:
+                # For example BrokenProcessPool if a worker process crashed
+                execution_results[calln] = {
+                    "status": "failure",
+                    "duration": time.time() - st_time,
+                    "message": f"{type(e).__name__}: {e}",
+                }
 
 
-def send_request(calln: int, execution_results: list[dict], scenario: str, hot_cold:str):
+def send_request(calln: int, scenario: str, hot_cold: str) -> dict:
     """
-    Execute the specified scenario for a thread.
+    Execute the specified scenario for a user. This runs in a separate process.
     Parameters:
-        calln:              The index number of the thread executing
-        execution_results:  A dict to put the results indexed by the calln
+        calln:              The index number of the user executing
         scenario:           The name of the scenario to execute.
         hot_cold:str        Either hot or cold. If cold try to change date ranges to force cold.
+    Returns:
+        A dict with status, duration and either bytes_read or message (for failures).
     """
     st_time = time.time()
     result = {}
@@ -194,13 +218,6 @@ def send_request(calln: int, execution_results: list[dict], scenario: str, hot_c
             "duration": duration,
             "bytes_read": bytes_read,
         }
-    except Exception as se:
-        duration = time.time() - st_time
-        result = {
-            "status": "failure",
-            "duration": duration,
-            "message": str(se),
-        }
     except Exception as e:
         duration = time.time() - st_time
         result = {
@@ -208,7 +225,7 @@ def send_request(calln: int, execution_results: list[dict], scenario: str, hot_c
             "duration": duration,
             "message": str(e),
         }
-    execution_results[calln] = result
+    return result
 
 
 def get_conus1_site_map(df):
@@ -394,11 +411,13 @@ def get_point_data(hot_cold:str, calln:int) -> int:
         "state": "NJ",
     }
     # Read site variables for query
-    _ = hf.get_site_variables(options)
+    site_df = hf.get_site_variables(options)
+    print(site_df.shape)
     bytes_read = 28000 # (got this from server side logs of actual download)
 
     # Read point data for query
-    _ = hf.get_point_data(options)
+    df = hf.get_point_data(options)
+    print(df.shape)
     bytes_read = bytes_read + 320000 # (got this from server side logs of actual download)
     return bytes_read
 
