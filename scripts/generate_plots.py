@@ -25,9 +25,9 @@ def main():
 def plot_scenario(scenario_name, output_dir):
     """Plot graphs related to the scenario name."""
 
-    log_artificats_path = "/home/HYDROAPP/common/performance/log_artifact.csv"
+    log_artifacts_path = "/home/hmei-hydro/HYDROAPP/common/performance/log_artifact.csv"
 
-    df = pd.read_csv(log_artificats_path)
+    df = pd.read_csv(log_artifacts_path)
     df['date'] = pd.to_datetime(df['date'], format='%Y-%m-%d:%H:%M:%S')
 
     oldhf_df = df[df['hf_hydrodata_version'].isin (["1.3.14", "1.3.16"])]
